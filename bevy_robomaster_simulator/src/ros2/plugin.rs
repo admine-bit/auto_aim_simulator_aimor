@@ -11,9 +11,8 @@ use crate::ros2::livox::{RosLivoxContext, RosLivoxPlugin};
 use crate::ros2::prelude::AverageRateLimiter;
 use crate::ros2::prelude::transform;
 use crate::ros2::topic::*;
-use crate::systems::{GimbalAimTarget, GimbalAimTracker, projectile_launch};
+use crate::systems::{GimbalAimTarget, GimbalAimTracker, request_projectile};
 use crate::util::entity_query::HierarchyQuery;
-use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
 use bevy::render::render_resource::TextureFormat;
 use r2r::ClockType::SystemTime;
@@ -285,7 +284,7 @@ fn process_subscription(
     mut commands: Commands,
     gimbal_cmd: ResMut<TopicSubscriber<GimbalCmdTopic>>,
     mut fire_rate_limiter: ResMut<FireRateLimiter>,
-    gimbal: Single<
+    mut gimbal: Query<
         (Entity, Option<&mut GimbalAimTracker>),
         (
             With<Controlled>,
@@ -295,7 +294,10 @@ fn process_subscription(
         ),
     >,
 ) {
-    let (gimbal_entity, mut tracker) = gimbal.into_inner();
+    let Ok((gimbal_entity, mut tracker)) = gimbal.single_mut() else {
+        crate::fire_trace::emit(serde_json::json!({"event":"ros_reject","reason":"gimbal_missing_or_multiple"}));
+        return;
+    };
     fire_rate_limiter.tick(time.delta());
     loop {
         let Ok(Some(cmd)) = gimbal_cmd.try_recv() else {
@@ -309,8 +311,10 @@ fn process_subscription(
         if cmd.fire_advice {
             if fire_rate_limiter.allow() {
                 commands.queue(|w: &mut World| {
-                    w.run_system_once(projectile_launch).unwrap();
+                    request_projectile(w,"ros",0);
                 });
+            } else {
+                crate::fire_trace::emit(serde_json::json!({"event":"ros_reject","reason":"outer_rate_limit"}));
             }
         }
 

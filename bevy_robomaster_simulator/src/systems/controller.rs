@@ -23,8 +23,8 @@ impl ControllerHelp {
     const fn keyboard() -> Self {
         Self {
             source: "keyboard+mouse",
-            manual: "Mouse Aim | LMB Shoot | hold RMB AutoAim | WASD Move | F3 Camera | Q Gyro | F5 Toggle AutoAim | 0-5 Vision Mode | Tab Slapper",
-            auto_aim: "Mouse Manual Override | LMB Shoot | RMB Hold / F5 Toggle AutoAim | WASD Move | Q Gyro | 0-5 Vision Mode | Tab Slapper",
+            manual: "Shift+LMB Lock Mouse | Esc Unlock | Mouse Aim | LMB Shoot | hold RMB AutoAim | WASD Move | F3 Camera | F4 Waveform | Q Gyro | F5 Toggle AutoAim | 0-5 Vision Mode | Tab Slapper",
+            auto_aim: "Shift+LMB Lock Mouse | Esc Unlock | Mouse Manual Override | LMB Shoot | RMB Hold / F5 Toggle AutoAim | WASD Move | F4 Waveform | Q Gyro | 0-5 Vision Mode | Tab Slapper",
         }
     }
 
@@ -228,8 +228,12 @@ pub fn clear_controller_input(mut controller: ResMut<ControllerState>) {
 
 pub fn sample_keyboard_controller(
     keyboard: Res<ButtonInput<KeyCode>>,
+    ui_capture: Option<Res<crate::waveform::UiInputCapture>>,
     mut controller: ResMut<ControllerState>,
 ) {
+    if ui_capture.is_some_and(|c| c.wants_keyboard) {
+        return;
+    }
     let keyboard_used = keyboard_controller_active(&keyboard);
     if keyboard_used {
         controller.use_help(ControllerHelp::keyboard());
@@ -299,14 +303,26 @@ pub fn sample_mouse_controller(
     cursor_options: Single<&CursorOptions>,
     mode: Res<CameraMode>,
     config: Res<SimulationConfig>,
+    ui_capture: Option<Res<crate::waveform::UiInputCapture>>,
     mut controller: ResMut<ControllerState>,
+    mut was_captured: Local<bool>,
 ) {
     let mouse_delta = mouse_motion_events
         .read()
         .fold(Vec2::ZERO, |total, event| total + event.delta);
-    let mouse_used = mouse_delta != Vec2::ZERO
-        || mouse_buttons.pressed(MouseButton::Left)
-        || mouse_buttons.pressed(MouseButton::Right);
+    let ui_blocks_mouse = ui_capture.is_some_and(|c| c.wants_pointer);
+    let cursor_captured = cursor_options.grab_mode != CursorGrabMode::None;
+    let just_relocked = cursor_captured && !*was_captured;
+    *was_captured = cursor_captured;
+    if crate::eval_scenario::spec_active() {
+        return;
+    }
+    let effective_delta =
+        effective_mouse_delta(mouse_delta, cursor_captured, ui_blocks_mouse, just_relocked);
+    let allow_buttons = cursor_captured && !ui_blocks_mouse && !just_relocked;
+    let left_pressed = allow_buttons && mouse_buttons.pressed(MouseButton::Left);
+    let right_pressed = allow_buttons && mouse_buttons.pressed(MouseButton::Right);
+    let mouse_used = effective_delta != Vec2::ZERO || left_pressed || right_pressed;
     if mouse_used {
         controller.use_help(ControllerHelp::keyboard());
         controller.clear_gamepad();
@@ -314,11 +330,11 @@ pub fn sample_mouse_controller(
 
     apply_mouse_input(
         &mut controller.controlled,
-        mouse_delta,
+        effective_delta,
         config.camera.mouse_sensitivity,
-        mode.0 != FollowingType::Free && cursor_options.grab_mode != CursorGrabMode::None,
-        mouse_buttons.pressed(MouseButton::Left),
-        mouse_buttons.pressed(MouseButton::Right),
+        mode.0 != FollowingType::Free && !ui_blocks_mouse && cursor_captured && !just_relocked,
+        left_pressed,
+        right_pressed,
     );
 }
 
@@ -554,6 +570,19 @@ fn clamp_axes_vec2(input: Vec2) -> Vec2 {
     Vec2::new(input.x.clamp(-1.0, 1.0), input.y.clamp(-1.0, 1.0))
 }
 
+fn effective_mouse_delta(
+    mouse_delta: Vec2,
+    cursor_captured: bool,
+    ui_blocks_mouse: bool,
+    just_relocked: bool,
+) -> Vec2 {
+    if cursor_captured && !ui_blocks_mouse && !just_relocked {
+        mouse_delta
+    } else {
+        Vec2::ZERO
+    }
+}
+
 fn mouse_gimbal_delta(mouse_delta: Vec2, sensitivity: f32) -> Vec2 {
     -mouse_delta * sensitivity
 }
@@ -682,5 +711,14 @@ mod tests {
 
         assert!(controller.controlled_chassis_spin());
         assert!(controller.remote_chassis_spin());
+    }
+
+    #[test]
+    fn mouse_delta_is_dropped_on_relock_or_when_uncaptured_or_ui_blocked() {
+        let spike = Vec2::new(420.0, -310.0);
+        assert_eq!(effective_mouse_delta(spike, true, false, true), Vec2::ZERO);
+        assert_eq!(effective_mouse_delta(spike, false, false, false), Vec2::ZERO);
+        assert_eq!(effective_mouse_delta(spike, true, true, false), Vec2::ZERO);
+        assert_eq!(effective_mouse_delta(spike, true, false, false), spike);
     }
 }

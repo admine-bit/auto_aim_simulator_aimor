@@ -66,6 +66,15 @@ impl MechanismState {
     }
     /// Split long frames at local/global deadlines; dark time never steals target time.
     pub fn tick(&mut self, delta_secs: f32, rng: &mut impl Rng) -> RuneTransition {
+        self.tick_with(delta_secs, rng, |_, _, _| {})
+    }
+    /// Advance motion in the same state/time slices as the mechanism timers.
+    pub(super) fn tick_with<R: Rng>(
+        &mut self,
+        delta_secs: f32,
+        rng: &mut R,
+        mut before_step: impl FnMut(&Self, f32, &mut R),
+    ) -> RuneTransition {
         if !delta_secs.is_finite() || delta_secs <= 0.0 {
             return RuneTransition::None;
         }
@@ -73,6 +82,7 @@ impl MechanismState {
         let mut result = RuneTransition::None;
         while left > EPS {
             let dt = left.min(self.next_deadline().max(0.0));
+            before_step(self, dt, rng);
             let transition = self.step(dt, rng);
             left -= dt;
             if transition != RuneTransition::None {

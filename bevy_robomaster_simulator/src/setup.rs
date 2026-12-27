@@ -73,7 +73,8 @@ pub fn setup(
     } else if config.render.main_camera_fxaa {
         main_camera.insert(Fxaa::default());
     }
-    if config.debug.egui {
+    let preview_owns_egui = cfg!(any(feature = "ros2", feature = "talos")) && config.preview.enabled;
+    if (config.debug.egui || config.waveform.enabled) && !preview_owns_egui {
         main_camera.insert(PrimaryEguiContext);
     }
     #[cfg(any(feature = "ros2", feature = "talos"))]

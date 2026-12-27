@@ -48,6 +48,8 @@ pub fn set_visibility(
     visibilities: &mut Query<&mut Visibility>,
 ) -> Result<(), bevy::ecs::query::QueryEntityError> {
     let mut visibility = visibilities.get_mut(entity)?;
-    *visibility = value;
+    if *visibility != value {
+        *visibility = value;
+    }
     Ok(())
 }

@@ -264,10 +264,13 @@ pub struct RuntimeState {
     pub timestamp_ns: u64,
     pub following: u8,
     pub vision_mode: u8,
-    pub _pad: [u8; 54],
+    /// Persistent lower-controller fire acknowledgement, flipped on actual normal-round spawn.
+    pub fire_toggle: u8,
+    pub _pad: [u8; 53],
 }
 const _: () = assert!(size_of::<RuntimeState>() == 64);
 const _: () = assert!(std::mem::offset_of!(RuntimeState, vision_mode) == 9);
+const _: () = assert!(std::mem::offset_of!(RuntimeState, fire_toggle) == 10);
 
 impl Default for RuntimeState {
     fn default() -> Self {
@@ -275,7 +278,8 @@ impl Default for RuntimeState {
             timestamp_ns: 0,
             following: 0,
             vision_mode: 1,
-            _pad: [0; 54],
+            fire_toggle: 0,
+            _pad: [0; 53],
         }
     }
 }

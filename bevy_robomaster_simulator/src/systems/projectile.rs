@@ -2,6 +2,7 @@ use avian3d::prelude::*;
 use bevy::input::gamepad::{GamepadRumbleIntensity, GamepadRumbleRequest};
 use bevy::prelude::*;
 use core::{f32::consts::PI, time::Duration};
+use bevy::ecs::system::RunSystemOnce;
 
 use crate::components::{
     Controlled, DartLaunch, DartProjectile, DartSetting, GameLayer, Infantry, InfantryChassis,
@@ -49,65 +50,92 @@ pub fn setup_projectile(
     ));
 }
 
-pub fn projectile_launch(
-    time: Res<Time>,
-    mut cooldown: ResMut<ProjectileCooldown>,
-    mut stats: ResMut<ProjectileStatistics>,
-    config: Res<SimulationConfig>,
-    _asset_server: Res<AssetServer>,
-    mut commands: Commands,
+pub fn projectile_launch(world: &mut World) {
+    request_projectile(world, "manual", 0);
+}
+
+/// All entry points share this world's cooldown and the virtual gameplay clock.
+/// Rejected requests are dropped. Zero cooldown permits every valid request.
+pub fn request_projectile(world: &mut World, source: &str, request_id: u64) -> bool {
+    let now = world.get_resource::<Time<Virtual>>().map(|t| t.elapsed());
+    let next = world.get_resource::<ProjectileCooldown>().map(|c| c.next_allowed);
+    let reject = |reason: &str| {
+        crate::fire_trace::emit(serde_json::json!({"event":"launch", "source":source,
+            "request_id":request_id.to_string(), "result":reason,
+            "sim_ns":now.map(|t|t.as_nanos().to_string()),
+            "next_allowed_ns":next.map(|t|t.as_nanos().to_string())}));
+        false
+    };
+    if let Some(reason) = crate::eval_scenario::launch_gate_reason(world) {
+        return reject(reason);
+    }
+    let (Some(now), Some(next)) = (now,next) else { return reject("missing_resource"); };
+    let Some(config) = world.get_resource::<SimulationConfig>().cloned() else { return reject("missing_config"); };
+    let Ok(duration) = ProjectileCooldown::duration(config.projectile.cooldown) else { return reject("invalid_cooldown"); };
+    if now < next { return reject("cooldown"); }
+    let Some(next_allowed) = now.checked_add(duration) else { return reject("invalid_cooldown"); };
+    if !world.contains_resource::<ProjectileStatistics>() { return reject("missing_statistics"); }
+    let Some(setting) = world.get_resource::<ProjectileSetting>() else { return reject("missing_setting"); };
+    let handles=(setting.0.clone(),setting.1.clone());
+    let mut infantry_query=world.query_filtered::<(&Transform,&LinearVelocity,&AngularVelocity), (With<Infantry>,With<Controlled>)>();
+    let Ok((infantry,linear,angular))=infantry_query.single(world) else { return reject("infantry_missing_or_multiple"); };
+    let (infantry,linear,angular)=(*infantry,*linear,*angular);
+    let mut gimbal_query=world.query_filtered::<&GlobalTransform,(With<Controlled>,With<InfantryGimbal>,Without<InfantryChassis>)>();
+    let Ok(gimbal)=gimbal_query.single(world) else { return reject("gimbal_missing_or_multiple"); };
+    let gimbal=*gimbal;
+    let mut offset_query=world.query_filtered::<&Transform,(With<Controlled>,With<InfantryLaunchOffset>)>();
+    let Ok(offset)=offset_query.single(world) else { return reject("muzzle_missing_or_multiple"); };
+    let (origin,direction)=projectile_launch_geometry(&infantry,&gimbal,offset);
+    if !origin.is_finite() || !direction.is_finite() || !linear.0.is_finite() || !angular.0.is_finite() ||
+        !infantry.rotation.is_finite() || !gimbal.rotation().is_finite() || !offset.rotation.is_finite() {
+        return reject("nonfinite_geometry");
+    }
+    if direction==Vec3::ZERO { return reject("zero_direction"); }
+    let p=&config.projectile;
+    if ![p.speed,p.mass,p.diameter,p.lifetime,p.friction,p.linear_damping].iter().all(|v|v.is_finite()) ||
+        p.speed<=0.0 || p.mass<=0.0 || p.diameter<=0.0 || p.lifetime<=0.0 || p.friction<0.0 || p.linear_damping<0.0 {
+        return reject("invalid_projectile_config");
+    }
+    let vel=linear.0+direction*p.speed;
+    if !vel.is_finite() { return reject("nonfinite_velocity"); }
+    // Spawn immediately in the exclusive world. No deferred spawn can fail after cooldown/count commit.
+    let entity=world.spawn((
+        RigidBody::Dynamic,
+        (Collider::sphere(p.diameter/2.0),SweptCcd::default(),SpeculativeMargin(0.001)),
+        Mass(p.mass),Friction::new(p.friction),Restitution::new(0.3),LinearDamping(p.linear_damping),
+        GameLayer::projectile_collision_layers(true),Mesh3d(handles.0),MeshMaterial3d(handles.1),
+        LinearVelocity(vel),angular,Transform::IDENTITY.with_translation(origin),
+        ProjectileLifetime(Timer::from_seconds(p.lifetime,TimerMode::Once)),
+        Projectile,RuneBullet{diameter_m:p.diameter},
+    )).id();
+    world.resource_mut::<ProjectileCooldown>().next_allowed=next_allowed;
+    world.resource_mut::<ProjectileStatistics>().increase_launch();
+    crate::eval_scenario::commit_spawned_shot(world);
+    // No rejection path reaches this commit: receiving a request, cooldown failure,
+    // or a later target impact must never manufacture a fire acknowledgement.
+    world.init_resource::<crate::components::ProjectileFireFeedback>();
+    let toggle = {
+        let mut feedback = world.resource_mut::<crate::components::ProjectileFireFeedback>();
+        feedback.toggle ^= 1;
+        feedback.toggle
+    };
+    #[cfg(feature = "talos")]
+    crate::talos::plugin::publish_fire_toggle(world, toggle);
+    crate::fire_trace::emit(serde_json::json!({"event":"launch", "source":source,
+        "request_id":request_id.to_string(), "result":"spawned", "projectile":entity.to_bits().to_string(),
+        "sim_ns":now.as_nanos().to_string(),"previous_next_ns":next.as_nanos().to_string(),
+        "next_allowed_ns":next_allowed.as_nanos().to_string(),
+        "launch_count":world.resource::<ProjectileStatistics>().launch_count,"fire_toggle":toggle}));
+    if world.contains_resource::<Messages<GamepadRumbleRequest>>() {
+        if let Err(error)=world.run_system_once(projectile_rumble) { warn!("projectile rumble unavailable: {error}"); }
+    }
+    true
+}
+
+fn projectile_rumble(
     controller: Option<Res<ControllerState>>,
     mut rumble_requests: MessageWriter<GamepadRumbleRequest>,
-    setting: Res<ProjectileSetting>,
-    infantry: Single<
-        (&Transform, &LinearVelocity, &AngularVelocity),
-        (With<Infantry>, With<Controlled>),
-    >,
-    gimbal: Single<
-        (&GlobalTransform, &InfantryGimbal),
-        (With<Controlled>, Without<InfantryChassis>),
-    >,
-    launch_offset: Single<&Transform, (With<Controlled>, With<InfantryLaunchOffset>)>,
 ) {
-    cooldown.tick(time.delta());
-    if !cooldown.is_finished() {
-        return;
-    }
-    cooldown.reset();
-
-    stats.increase_launch();
-    let (origin, direction) = projectile_launch_geometry(infantry.0, gimbal.0, &launch_offset);
-    if direction == Vec3::ZERO {
-        return;
-    }
-    let vel = infantry.1.0 + direction * config.projectile.speed;
-    commands.spawn((
-        RigidBody::Dynamic,
-        (
-            Collider::sphere(config.projectile.diameter / 2.0),
-            SweptCcd::default(),
-            // Keep complex frame triangles from producing distant speculative ghost hits.
-            SpeculativeMargin(0.001),
-        ),
-        Mass(config.projectile.mass),
-        Friction::new(config.projectile.friction),
-        Restitution::new(0.3),
-        LinearDamping(config.projectile.linear_damping),
-        GameLayer::projectile_collision_layers(true),
-        Mesh3d(setting.0.clone()),
-        MeshMaterial3d(setting.1.clone()),
-        LinearVelocity(vel),
-        AngularVelocity(infantry.2.0),
-        Transform::IDENTITY.with_translation(origin),
-        ProjectileLifetime(Timer::from_seconds(
-            config.projectile.lifetime,
-            TimerMode::Once,
-        )),
-        Projectile,
-        RuneBullet {
-            diameter_m: config.projectile.diameter,
-        },
-    ));
     request_controller_rumble(
         controller.as_deref(),
         &mut rumble_requests,
@@ -228,13 +256,25 @@ pub fn dart_launch(
 
 pub fn cleanup_projectiles(
     time: Res<Time>,
+    virtual_time: Res<Time<Virtual>>,
     mut commands: Commands,
     mut projectiles: Query<(Entity, &mut ProjectileLifetime)>,
 ) {
     for (entity, mut lifetime) in &mut projectiles {
         lifetime.tick(time.delta());
         if lifetime.is_finished() {
+            crate::fire_trace::emit(serde_json::json!({
+                "event": "terminal",
+                "projectile": entity.to_bits().to_string(),
+                "state": "miss_confirmed",
+                "reason": "expired",
+                "sim_ns": virtual_time.elapsed().as_nanos().to_string(),
+            }));
             commands.entity(entity).despawn();
         }
     }
 }
+
+#[cfg(test)]
+#[path = "projectile_tests.rs"]
+mod tests;

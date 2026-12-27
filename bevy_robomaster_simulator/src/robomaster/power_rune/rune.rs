@@ -61,15 +61,30 @@ impl Default for PowerRuneMechanism {
 fn rune_activation_tick(
     mut commands: Commands,
     time: Res<Time>,
-    mut runes: Query<(Entity, &mut PowerRuneMechanism, &mut PowerRuneRotation)>,
+    mut runes: Query<(
+        Entity,
+        &mut PowerRuneMechanism,
+        &mut PowerRuneRotation,
+        &mut Transform,
+    )>,
 ) {
     let delta_secs = time.delta_secs();
     let mut rng = rand::rng();
 
-    for (entity, mut mechanism, mut rotation) in &mut runes {
-        if mechanism.state.tick(delta_secs, &mut rng) == RuneTransition::Activated {
+    for (entity, mut mechanism, mut rotation, mut transform) in &mut runes {
+        // A frame can cross several state boundaries. Integrate each interval
+        // with its own profile instead of applying the final state to all of dt.
+        let transition = mechanism
+            .state
+            .tick_with(delta_secs, &mut rng, |state, dt, rng| {
+                rotation.sync_activation(state.mode(), state.is_activating(), rng);
+                rotation.rotate(state.mode(), &mut transform, dt);
+            });
+        if transition == RuneTransition::Activated {
             commands.trigger(RuneActivated { rune: entity });
         }
+        // Also synchronize when the frame ends exactly at a transition, so a
+        // newly entered large-rune profile is reported with t = 0 immediately.
         rotation.sync_activation(
             mechanism.state.mode(),
             mechanism.state.is_activating(),
@@ -87,16 +102,6 @@ fn apply_power_rune_visuals(
     }
 }
 
-fn rune_rotation_system(
-    time: Res<Time>,
-    mut runes: Query<(&PowerRune, &mut PowerRuneRotation, &mut Transform)>,
-) {
-    let dt = time.delta_secs();
-    for (rune, mut rotation, mut transform) in &mut runes {
-        rotation.rotate(rune.mode, &mut transform, dt);
-    }
-}
-
 #[derive(Default)]
 pub(super) struct PowerRuneUpdatePlugin;
 
@@ -104,12 +109,11 @@ impl bevy::app::Plugin for PowerRuneUpdatePlugin {
     fn build(&self, app: &mut bevy::app::App) {
         app.add_systems(
             Update,
-            (
-                rune_activation_tick,
-                apply_power_rune_visuals,
-                rune_rotation_system,
-            )
-                .chain(),
+            (rune_activation_tick, apply_power_rune_visuals).chain(),
         );
     }
 }
+
+#[cfg(test)]
+#[path = "rune_tests.rs"]
+mod tests;

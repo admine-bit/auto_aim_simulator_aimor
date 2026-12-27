@@ -51,7 +51,7 @@ impl OutpostRotator {
 }
 
 #[derive(Resource, Debug, Copy, Clone, PartialEq, Eq, Hash, Default)]
-struct OutpostRotationMode(RotationMode);
+pub(crate) struct OutpostRotationMode(pub(crate) RotationMode);
 
 fn debug_cycle_outpost_rotation(
     keyboard: Res<ButtonInput<KeyCode>>,

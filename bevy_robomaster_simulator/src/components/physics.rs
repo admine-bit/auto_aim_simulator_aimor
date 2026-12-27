@@ -88,8 +88,24 @@ impl GameLayer {
 #[derive(Component, Deref, DerefMut)]
 pub struct ProjectileLifetime(pub Timer);
 
-#[derive(Resource, Deref, DerefMut)]
-pub struct ProjectileCooldown(pub Timer);
+#[derive(Resource, Default)]
+pub struct ProjectileCooldown {
+    pub next_allowed: std::time::Duration,
+}
+
+/// Persistent simulated lower-controller acknowledgement. A request is not a shot;
+/// flip only after a normal projectile has actually been spawned and counted.
+#[derive(Resource, Default)]
+pub struct ProjectileFireFeedback {
+    pub toggle: u8,
+}
+
+impl ProjectileCooldown {
+    pub fn duration(seconds: f32) -> Result<std::time::Duration, &'static str> {
+        std::time::Duration::try_from_secs_f32(seconds)
+            .map_err(|_| "projectile.cooldown must be finite, nonnegative and representable")
+    }
+}
 
 #[derive(Resource)]
 pub struct ProjectileSetting(pub Handle<Mesh>, pub Handle<StandardMaterial>);

@@ -1,6 +1,6 @@
 mod armor;
 mod common;
-mod outpost;
+pub(crate) mod outpost;
 pub mod power_rune;
 pub mod prelude;
 pub mod tech_core;

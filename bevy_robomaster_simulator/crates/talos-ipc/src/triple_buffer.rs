@@ -117,3 +117,23 @@ impl<'a, S> TripleBufferConsumer<'a, S> {
         (self.state.load(Ordering::Acquire) & FLAG_NEW) != 0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU8;
+
+    #[test]
+    fn latest_command_can_replace_an_unconsumed_fire_pulse() {
+        let state=AtomicU8::new(0); let mut write=1; let mut read=2;
+        let mut slots=[(0u64,false);3];
+        unsafe {
+            let mut producer=TripleBufferProducer::new(&state,&mut write,&mut slots);
+            *producer.borrow_mut()=(101,true);producer.publish();
+            *producer.borrow_mut()=(102,false);producer.publish();
+            let mut consumer=TripleBufferConsumer::new(&state,&mut read,&slots);
+            assert_eq!(consumer.borrow(),Some(&(102,false)));
+            assert!(consumer.borrow().is_none());
+        }
+    }
+}

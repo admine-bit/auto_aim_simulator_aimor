@@ -67,7 +67,7 @@ impl UiMaterial for ScopeMaterial {
 struct ScopeMaterialHandle(Handle<ScopeMaterial>);
 
 #[derive(Component)]
-struct HudRoot;
+pub struct HudRoot;
 
 #[derive(Component, Clone, Copy)]
 enum HudText {
@@ -470,7 +470,11 @@ fn update_hud(
         Projection::Perspective(p) => (p.fov, p.aspect_ratio),
         _ => return,
     };
-    let window_aspect = window.width() / window.height().max(1.0);
+    let (hud_w, hud_h) = match (root.1.width, root.1.height) {
+        (Val::Px(w), Val::Px(h)) if w > 1.0 && h > 1.0 => (w, h),
+        _ => (window.width(), window.height().max(1.0)),
+    };
+    let window_aspect = hud_w / hud_h.max(1.0);
     let radius = window_aspect.min(1.0) * 0.46;
     let fy = 0.5 / (fov * 0.5).tan();
     let fx = fy * window_aspect / aspect;
@@ -507,7 +511,7 @@ fn update_hud(
                     if (distance - range).abs() < 0.5
                         || used_rows
                             .iter()
-                            .any(|y| (p.y - y).abs() * window.height() < 18.0)
+                            .any(|y| (p.y - y).abs() * hud_h < 18.0)
                     {
                         return false;
                     }

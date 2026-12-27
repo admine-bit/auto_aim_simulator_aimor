@@ -19,21 +19,57 @@ fn set_cursor_captured(cursor_options: &mut CursorOptions, captured: bool) {
     };
 }
 
-pub fn capture_cursor_on_startup(mut cursor_options: Single<&mut CursorOptions>) {
-    set_cursor_captured(&mut cursor_options, true);
+pub fn should_capture_cursor_on_startup(eval_spec_active: bool) -> bool {
+    !eval_spec_active
+}
+
+pub fn capture_cursor_on_startup(
+    config: Res<SimulationConfig>,
+    mut cursor_options: Single<&mut CursorOptions>,
+) {
+    let capture = !config.radar_station.is_enabled()
+        && should_capture_cursor_on_startup(crate::eval_scenario::spec_active());
+    set_cursor_captured(&mut cursor_options, capture);
+}
+
+pub fn should_capture_cursor(
+    currently_captured: bool,
+    escape_just_pressed: bool,
+    shift_pressed: bool,
+    left_just_pressed: bool,
+    ui_wants_pointer: bool,
+) -> Option<bool> {
+    if escape_just_pressed {
+        return Some(false);
+    }
+    if !currently_captured && shift_pressed && left_just_pressed && !ui_wants_pointer {
+        return Some(true);
+    }
+    None
 }
 
 pub fn cursor_capture_controls(
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     keyboard: Res<ButtonInput<KeyCode>>,
+    ui_capture: Option<Res<crate::waveform::UiInputCapture>>,
     mut cursor_options: Single<&mut CursorOptions>,
 ) {
-    if keyboard.just_pressed(KeyCode::Escape) {
-        set_cursor_captured(&mut cursor_options, false);
-    } else if mouse_buttons.just_pressed(MouseButton::Left)
-        || mouse_buttons.just_pressed(MouseButton::Right)
-    {
-        set_cursor_captured(&mut cursor_options, true);
+    if crate::eval_scenario::spec_active() {
+        return;
+    }
+    let shift_pressed =
+        keyboard.pressed(KeyCode::ShiftLeft) || keyboard.pressed(KeyCode::ShiftRight);
+    let currently_captured = cursor_options.grab_mode != CursorGrabMode::None;
+    let ui_wants_pointer = ui_capture.is_some_and(|c| c.wants_pointer);
+
+    if let Some(captured) = should_capture_cursor(
+        currently_captured,
+        keyboard.just_pressed(KeyCode::Escape),
+        shift_pressed,
+        mouse_buttons.just_pressed(MouseButton::Left),
+        ui_wants_pointer,
+    ) {
+        set_cursor_captured(&mut cursor_options, captured);
     }
 }
 
@@ -150,5 +186,28 @@ mod tests {
         set_cursor_captured(&mut cursor, false);
         assert!(cursor.visible);
         assert_eq!(cursor.grab_mode, CursorGrabMode::None);
+    }
+
+    #[test]
+    fn reentering_mouse_control_requires_shift_and_left_click_outside_ui() {
+        assert_eq!(should_capture_cursor(false, false, false, true, false), None);
+        assert_eq!(should_capture_cursor(false, false, true, false, false), None);
+        assert_eq!(should_capture_cursor(false, false, false, false, false), None);
+        assert_eq!(should_capture_cursor(false, false, true, true, true), None);
+        assert_eq!(
+            should_capture_cursor(false, false, true, true, false),
+            Some(true)
+        );
+        assert_eq!(
+            should_capture_cursor(true, true, false, false, false),
+            Some(false)
+        );
+        assert_eq!(should_capture_cursor(true, false, true, true, false), None);
+    }
+
+    #[test]
+    fn startup_cursor_capture_is_disabled_during_eval_scenarios() {
+        assert!(!should_capture_cursor_on_startup(true));
+        assert!(should_capture_cursor_on_startup(false));
     }
 }

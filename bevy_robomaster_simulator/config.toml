@@ -9,7 +9,9 @@ large_success_count = 0
 # Rendering present mode. Use `auto_no_vsync` to exceed 60Hz for Talos/ROS2 capture.
 # Options: auto_vsync, auto_no_vsync, fifo, fifo_relaxed, mailbox, immediate
 present_mode = "auto_no_vsync"
-max_fps = 100 # 为视觉提供最高 100 FPS 图像并压缩仿真占用；需更高采样率时调大，0 表示不限帧
+max_fps = 100 # 桌面流畅优先：默认 100 FPS；提高上限前需同时验证整机与鼠标停顿
+width = 1600
+height = 980
 
 [debug]
 # Turn these on only when needed; they noticeably reduce FPS.
@@ -17,6 +19,20 @@ egui = false
 inspector = false
 # Prints FPS/frametime diagnostics to console.
 diagnostics = true
+
+[waveform]
+# Built-in PlotJuggler/VOFA-style waveform dock along the bottom edge of the simulator window.
+# Press Esc to unlock mouse; hold Shift + Left Click outside UI to lock mouse back into the simulator.
+# Drag the top border or any pane's corner grip (or click Max) to grow curves and auto-shrink the video preview.
+enabled = true
+# Show the bottom waveform dock immediately on launch; press F4 anytime to toggle.
+open_on_start = true
+bind = "0.0.0.0:9870"
+time_window_s = 10.0
+max_samples = 6000
+use_packet_time = true
+panel_height = 340.0
+preview_scale = 0.92
 
 [preview]
 # On-screen preview: blits the captured image when Talos capture is active.
@@ -74,6 +90,16 @@ height = 720
 near = 0.1
 far = 80.0
 
+# 仿真相机RGB出口压力测试；不改视觉源码/输入协议、深度、姿态、运动或判分。
+[capture.noise]
+enabled = false              # bool，缺键false；仅带噪验收时开启，正常基线关闭，可热更新。
+seed = 20261125              # u64固定种子；同输入对照时保持不变，独立于机关随机源。
+read_std_dn = 1.5            # DN，0~64；8位读出噪声标准差，0关闭，按实际采集另行标定。
+shot_variance_per_dn = 0.01  # DN²/DN，0~4；亮度相关噪声方差系数，0关闭，非已标定光子模型。
+gain_log_std = 0.01          # 无单位，0~0.25；逐帧对数增益波动标准差，随机量限于±3σ。
+blur_sigma_px = 0.4          # px，0~0.8；归一化三抽头空间高斯PSF，0关闭，不表示真实曝光积分。
+impulse_probability = 0.000001 # 每像素概率，0~1；暗点/单通道热坏点，0关闭，按测试压力调整。
+
 [livox_ros]
 enabled = true
 frame_id = "camera_link"
@@ -96,6 +122,13 @@ gimbal_pitch_limit = 0.785      # rad - gimbal pitch limit (~45 degrees)
 max_speed = 6.0                 # m/s - maximum vehicle speed
 linear_acceleration = 6.0       # m/s^2 - linear acceleration
 acceleration_exponent = 2.5    # exponent for non-linear acceleration curve
+
+# 仿真启动时叠加到生成的视觉运行配置，不改视觉源码；修改后重启联调，0 表示不补偿。
+[vehicle.gimbal_offset]
+yaw_deg = -0.44                 # 装甲板链路补偿：瞄准偏右时调正（向左转），偏左时调负（向右转），单位度
+pitch_deg = -1.37               # 装甲板链路补偿：瞄准偏低时调正（抬高），偏高时调负（压低），单位度
+buff_yaw_deg = -0.69            # 能量机关（符）链路独立补偿，单位度
+buff_pitch_deg = -1.75          # 能量机关（符）链路独立补偿，单位度
 
 # Closed-loop tracking of external auto-aim (Talos/ROS2) gimbal commands.
 # Yaw and pitch are independent loops with independent gains.
@@ -146,3 +179,28 @@ automatic_range = true         # 用准星射线测距；固定距离校准时�
 manual_range_m = 5.0            # 手动距离及准星未测到碰撞体时的参考距离（米）；PgUp/PgDn 临时调整
 max_range_m = 50.0              # 测距及手动距离上限（米）；需要校准更远目标时调大
 range_step_m = 0.5              # PgUp/PgDn 每次调整的米数；按住 Shift 时使用十分之一步长
+
+[radar_station]
+# 雷达站高架 3D 视觉 + Livox 点云 + 8 车实战轨迹联合仿真接口（默认关闭以保持原有自瞄联调不变；也可设环境变量 DAEDALUS_RADAR_ENABLE=1 开启）
+enabled = false
+shm_path = "/dev/shm/imca_radar_sim_v1"
+arena_position = [-0.43, 7.50, 4.10] # RMUC2027 红方官方雷达基座前缘 + 1.7m 自建架总高 (米, 28x15m 坐标系)
+yaw_deg = 0.0
+pitch_down_deg = 16.5
+color_width = 1440
+color_height = 1080
+color_fov_y_deg = 52.0
+# Real Livox Horizon specs: 81.7° (H) x 25.1° (V), 240,000 pts/s (24,000 pts @ 10Hz).
+# Aspect ratio 1248/320 = 3.90 matches tan(81.7°/2)/tan(25.1°/2) = 3.885 with zero side clipping.
+lidar_width = 1248
+lidar_height = 320
+lidar_fov_y_deg = 25.1
+lidar_hfov_deg = 81.7
+lidar_publish_hz = 10.0
+lidar_max_points = 24000
+lidar_near = 0.2
+lidar_far = 35.0
+replay_8robots = true
+replay_path = "assets/maps/rmuc2027/radar_replay_plutosdr_match.json" # 实场 PlutoSDR 解包动态轨迹（可切回 radar_replay_8robots.json）
+replay_speed = 1.0
+replay_start_s = 0.0

@@ -488,6 +488,10 @@ fn detect_rune_impacts(
         }
         *previous = now;
         let outcome = mechanism.state_mut().hit(target.target, &mut rng);
+        crate::fire_trace::emit(serde_json::json!({"event":"rune_impact",
+            "projectile":projectile.to_bits().to_string(),"rune":target.rune.to_bits().to_string(),
+            "target":target.target,"ring":ring,"radial_mm":radial_mm,
+            "outcome":format!("{outcome:?}"),"sim_ns":time.elapsed().as_nanos().to_string()}));
         rotation.sync_activation(
             mechanism.state().mode(),
             mechanism.state().is_activating(),

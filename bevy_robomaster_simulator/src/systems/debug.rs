@@ -46,7 +46,7 @@ pub fn spawn_text(commands: &mut Commands) {
         HelpText,
         Node {
             position_type: PositionType::Absolute,
-            bottom: Val::Px(12.0),
+            top: Val::Px(12.0),
             left: Val::Px(12.0),
             ..default()
         },
@@ -61,12 +61,15 @@ pub fn update_help_text(
     vision_mode: Res<VisionMode>,
 ) {
     for mut text in text.iter_mut() {
-        *text = create_help_text(
+        let updated = create_help_text(
             auto_aim.load(std::sync::atomic::Ordering::Acquire),
             &stats,
             &controller,
             *vision_mode,
         );
+        if text.0 != updated.0 {
+            *text = updated;
+        }
     }
 }
 

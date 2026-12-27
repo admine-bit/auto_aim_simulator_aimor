@@ -66,7 +66,9 @@ impl Control for Controller {
                     Activation::Completed => completed,
                 };
                 if let Ok(mut mesh_material) = param.mesh_materials.get_mut(*entity) {
-                    mesh_material.0 = apply.clone()
+                    if mesh_material.0 != *apply {
+                        mesh_material.0 = apply.clone();
+                    }
                 }
             }
             Self::Visibility(deactivated, activating, activated, completed) => {

@@ -32,6 +32,128 @@ pub struct SimulationConfig {
     pub camera: CameraConfig,
     #[serde(default)]
     pub ballistic_hud: BallisticHudConfig,
+    #[serde(default)]
+    pub waveform: WaveformConfig,
+    #[serde(default)]
+    pub radar_station: RadarStationConfig,
+}
+
+#[derive(Deserialize, Reflect, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct RadarStationConfig {
+    pub enabled: bool,
+    pub shm_path: String,
+    pub arena_position: [f32; 3],
+    pub yaw_deg: f32,
+    pub pitch_down_deg: f32,
+    pub color_width: u32,
+    pub color_height: u32,
+    pub color_fov_y_deg: f32,
+    pub lidar_width: u32,
+    pub lidar_height: u32,
+    pub lidar_fov_y_deg: f32,
+    pub lidar_hfov_deg: f32,
+    pub lidar_publish_hz: f32,
+    pub lidar_max_points: u32,
+    pub lidar_near: f32,
+    pub lidar_far: f32,
+    pub replay_8robots: bool,
+    pub replay_path: String,
+    pub replay_speed: f32,
+    pub replay_start_s: f32,
+}
+
+impl Default for RadarStationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            shm_path: "/dev/shm/imca_radar_sim_v1".to_string(),
+            arena_position: [-0.43, 7.50, 4.10],
+            yaw_deg: 0.0,
+            pitch_down_deg: 16.5,
+            color_width: 1440,
+            color_height: 1080,
+            color_fov_y_deg: 52.0,
+            lidar_width: 1248,
+            lidar_height: 320,
+            lidar_fov_y_deg: 25.1,
+            lidar_hfov_deg: 81.7,
+            lidar_publish_hz: 10.0,
+            lidar_max_points: 24_000,
+            lidar_near: 0.2,
+            lidar_far: 35.0,
+            replay_8robots: true,
+            replay_path: "assets/maps/rmuc2027/radar_replay_8robots.json".to_string(),
+            replay_speed: 1.0,
+            replay_start_s: 12.0,
+        }
+    }
+}
+
+impl RadarStationConfig {
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+            || std::env::var("DAEDALUS_RADAR_ENABLE")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+    }
+}
+
+#[derive(Deserialize, Reflect, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct WaveformConfig {
+    /// Enable the built-in UDP waveform viewer and listener.
+    pub enabled: bool,
+    /// Show the bottom waveform dock immediately on startup (toggle anytime with F4).
+    pub open_on_start: bool,
+    /// Local UDP bind address for incoming JSON (`Plotter::plot`) or VOFA JustFloat packets.
+    pub bind: String,
+    /// Default sliding time window in seconds for live follow mode.
+    pub time_window_s: f64,
+    /// Maximum samples retained per channel in the ring buffer.
+    pub max_samples: usize,
+    /// Prefer packet timestamp fields (`1t`, `time`, `timestamp`, `t`, `command_time_s`) if monotonic.
+    pub use_packet_time: bool,
+    /// Default height of the bottom waveform dock in logical pixels.
+    pub panel_height: f32,
+    /// Scale factor (0.5..=1.0) applied to the video preview inside the top area above the dock.
+    pub preview_scale: f32,
+}
+
+impl Default for WaveformConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            open_on_start: true,
+            bind: "0.0.0.0:9870".to_string(),
+            time_window_s: 10.0,
+            max_samples: 6000,
+            use_packet_time: true,
+            panel_height: 340.0,
+            preview_scale: 0.92,
+        }
+    }
+}
+
+impl WaveformConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        self.bind
+            .parse::<std::net::SocketAddr>()
+            .map_err(|e| format!("waveform.bind must be a valid socket address: {e}"))?;
+        if !self.time_window_s.is_finite() || self.time_window_s <= 0.0 {
+            return Err("waveform.time_window_s must be a finite value > 0".to_string());
+        }
+        if self.max_samples < 10 {
+            return Err("waveform.max_samples must be at least 10".to_string());
+        }
+        if !self.panel_height.is_finite() || self.panel_height < 120.0 {
+            return Err("waveform.panel_height must be a finite value >= 120".to_string());
+        }
+        if !self.preview_scale.is_finite() || !(0.4..=1.0).contains(&self.preview_scale) {
+            return Err("waveform.preview_scale must be between 0.4 and 1.0".to_string());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Reflect, Clone, Default)]
@@ -101,6 +223,8 @@ impl Default for BallisticHudConfig {
 pub struct WindowConfig {
     pub present_mode: String,
     pub max_fps: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
 impl Default for WindowConfig {
@@ -109,6 +233,8 @@ impl Default for WindowConfig {
             // Presentation is independent of the configurable CPU frame budget.
             present_mode: "auto_no_vsync".to_string(),
             max_fps: 100,
+            width: 1600,
+            height: 980,
         }
     }
 }
@@ -337,6 +463,7 @@ pub struct VehicleConfig {
     pub max_speed: f32,
     pub linear_acceleration: f32,
     pub acceleration_exponent: f32,
+    pub gimbal_offset: GimbalOffsetConfig,
     #[serde(default)]
     pub gimbal_pid: GimbalPidConfig,
 }
@@ -352,9 +479,35 @@ impl Default for VehicleConfig {
             max_speed: 4.0,
             linear_acceleration: 8.0,
             acceleration_exponent: 10.0,
+            gimbal_offset: GimbalOffsetConfig::default(),
             gimbal_pid: GimbalPidConfig::default(),
         }
     }
+}
+
+/// 默认联调启动器叠加到生成的视觉运行配置，单位为度；修改后需重启联调。
+#[derive(Deserialize, Reflect, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct GimbalOffsetConfig {
+    /// 瞄准偏右时调正（向左），偏左时调负（向右）。
+    #[serde(deserialize_with = "deserialize_gimbal_offset")]
+    pub yaw_deg: f32,
+    /// 瞄准偏低时调正（抬高），偏高时调负（压低）。
+    #[serde(deserialize_with = "deserialize_gimbal_offset")]
+    pub pitch_deg: f32,
+}
+
+fn deserialize_gimbal_offset<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let angle = f32::deserialize(deserializer)?;
+    if !angle.is_finite() {
+        return Err(serde::de::Error::custom(
+            "vehicle.gimbal_offset angles must be finite numbers in degrees",
+        ));
+    }
+    Ok(angle)
 }
 
 /// Gains for the closed-loop gimbal tracking used by every remote/auto-aim command.
@@ -479,6 +632,8 @@ pub struct CameraConfig {
 pub struct CapturePipelineConfig {
     pub color: CaptureStreamConfig,
     pub depth: DepthCaptureConfig,
+    #[serde(deserialize_with = "crate::capture::noise::deserialize_config")]
+    pub noise: crate::capture::noise::CameraNoiseConfig,
 }
 
 impl Default for CapturePipelineConfig {
@@ -486,6 +641,7 @@ impl Default for CapturePipelineConfig {
         Self {
             color: CaptureStreamConfig::default(),
             depth: DepthCaptureConfig::default(),
+            noise: crate::capture::noise::CameraNoiseConfig::default(),
         }
     }
 }
@@ -555,13 +711,24 @@ impl Default for LivoxRosConfig {
 impl SimulationConfig {
     pub fn load() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let content = std::fs::read_to_string("config.toml")?;
-        Ok(toml::from_str(&content)?)
+        let config: Self = toml::from_str(&content)?;
+        crate::components::ProjectileCooldown::duration(config.projectile.cooldown)?;
+        config.capture.noise.validate()?;
+        config.waveform.validate()?;
+        Ok(config)
     }
 }
 
 impl Default for SimulationConfig {
     fn default() -> Self {
         Self::load().unwrap_or_else(|e| {
+            if e.to_string().contains("projectile.cooldown")
+                || e.to_string().contains("vehicle.gimbal_offset")
+                || e.to_string().contains("capture.noise")
+                || e.to_string().contains("waveform.")
+            {
+                panic!("Invalid simulation configuration: {e}");
+            }
             warn!("Failed to load config.toml: {}, using defaults", e);
             Self {
                 window: WindowConfig::default(),
@@ -594,6 +761,8 @@ impl Default for SimulationConfig {
                     mouse_sensitivity: 0.003,
                 },
                 ballistic_hud: BallisticHudConfig::default(),
+                waveform: WaveformConfig::default(),
+                radar_station: RadarStationConfig::default(),
             }
         })
     }
@@ -611,6 +780,7 @@ impl Plugin for ConfigPlugin {
     fn build(&self, app: &mut App) {
         let config = SimulationConfig::default();
         config.power_rune.log_manual_setting();
+        info!("CAMERA_NOISE_CONFIG {}", serde_json::to_string(&config.capture.noise).unwrap());
 
         // Set up file watcher using crossbeam-channel for thread safety
         let (tx, rx): (
@@ -678,6 +848,9 @@ fn config_hot_reload(
                     if config.scene != new_config.scene {
                         warn!("Scene model changes take effect after restarting the simulator");
                     }
+                    if config.capture.noise != new_config.capture.noise {
+                        info!("CAMERA_NOISE_CONFIG {}", serde_json::to_string(&new_config.capture.noise).unwrap());
+                    }
                     if config.physics.substep_count != new_config.physics.substep_count {
                         if let Some(substeps) = substeps.as_deref_mut() {
                             substeps.0 = new_config.physics.substep_count;
@@ -719,6 +892,30 @@ mod tests {
     #[test]
     fn checked_in_config_parses() {
         SimulationConfig::load().unwrap();
+    }
+
+    #[test]
+    fn gimbal_offsets_default_to_zero_in_legacy_config() {
+        let mut document: toml::Value = toml::from_str(include_str!("../config.toml")).unwrap();
+        document["vehicle"].as_table_mut().unwrap().remove("gimbal_offset");
+        let config: SimulationConfig = document.try_into().unwrap();
+        assert_eq!(config.vehicle.gimbal_offset, GimbalOffsetConfig::default());
+    }
+
+    #[test]
+    fn gimbal_offsets_parse_degrees_and_reject_nonfinite_values() {
+        let offsets: GimbalOffsetConfig =
+            toml::from_str("yaw_deg = -1.25\npitch_deg = 2.5").unwrap();
+        assert_eq!(offsets.yaw_deg, -1.25);
+        assert_eq!(offsets.pitch_deg, 2.5);
+        for field in ["yaw_deg", "pitch_deg"] {
+            for value in ["nan", "+nan", "inf", "-inf", "1e100", "\"1.0\""] {
+                assert!(
+                    toml::from_str::<GimbalOffsetConfig>(&format!("{field} = {value}")).is_err(),
+                    "accepted invalid {field}: {value}"
+                );
+            }
+        }
     }
 
     #[test]

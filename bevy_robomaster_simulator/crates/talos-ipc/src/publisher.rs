@@ -210,6 +210,21 @@ impl ShmPublisher {
             meta.runtime_state.following = state.following;
             AtomicU8::from_ptr(&raw mut meta.runtime_state.vision_mode)
                 .store(state.vision_mode, Ordering::Release);
+            Self::store_fire_toggle(&mut meta.runtime_state, state.fire_toggle);
+        }
+    }
+
+    /// Publish immediately at the committed spawn, without waiting for a camera readback.
+    pub fn publish_fire_toggle(&mut self, toggle: u8) {
+        unsafe {
+            Self::store_fire_toggle(&mut self.meta_region.as_mut::<ShmMetaRegion>().runtime_state, toggle);
+        }
+    }
+
+    fn store_fire_toggle(state: &mut RuntimeState, toggle: u8) {
+        // Single-byte publication leaves the other runtime fields and the v2 layout intact.
+        unsafe {
+            AtomicU8::from_ptr(&raw mut state.fire_toggle).store(toggle & 1, Ordering::Release);
         }
     }
 
@@ -247,6 +262,26 @@ fn aux_f32_to_bytes(aux_f32: [f32; 4]) -> [u8; 16] {
         bytes[i * 4..(i + 1) * 4].copy_from_slice(&value.to_le_bytes());
     }
     bytes
+}
+
+#[cfg(test)]
+mod fire_feedback_tests {
+    use super::*;
+
+    #[test]
+    fn fire_toggle_uses_one_reserved_byte_without_changing_the_v2_abi() {
+        assert_eq!(size_of::<ShmMetaRegion>(), 3712);
+        assert_eq!(std::mem::offset_of!(ShmMetaRegion, runtime_state), 3648);
+        assert_eq!(std::mem::offset_of!(RuntimeState, fire_toggle), 10);
+        let mut state = RuntimeState { timestamp_ns: 123, following: 1, vision_mode: 3,
+            fire_toggle: 0, _pad: [0xCC; 53] };
+        for toggle in [1, 1, 0, 0, 1] {
+            ShmPublisher::store_fire_toggle(&mut state, toggle);
+            assert_eq!(state.fire_toggle, toggle);
+            assert_eq!((state.timestamp_ns, state.following, state.vision_mode), (123, 1, 3));
+            assert_eq!(state._pad, [0xCC; 53]);
+        }
+    }
 }
 
 /// Trait for initializing triple buffer state

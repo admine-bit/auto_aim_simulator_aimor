@@ -18,7 +18,20 @@ use bevy::{
     },
 };
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use crate::capture::noise::{CameraNoiseConfig, apply_rgb_noise};
+use bevy::render::{Extract, ExtractSchedule};
+
+#[derive(Resource, Default)]
+struct ExtractedCameraNoise(CameraNoiseConfig);
+
+fn extract_camera_noise(
+    mut noise: ResMut<ExtractedCameraNoise>,
+    config: Extract<Option<Res<crate::config::SimulationConfig>>>,
+) {
+    if let Some(config) = config.as_ref() { noise.0 = config.capture.noise.clone(); }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CaptureFrameId(u64);
@@ -358,7 +371,8 @@ struct ImageCopyDriverInstalled(bool);
 struct ImageCopier {
     config: CaptureConfig,
     src_image: Handle<Image>,
-    queue: Mutex<VecDeque<(Buffer, Vec<DynSnapshotSync>, u32, u32, TextureFormat)>>,
+    queue: Mutex<VecDeque<(Buffer, Vec<DynSnapshotSync>, u32, u32, TextureFormat, CameraNoiseConfig, u64)>>,
+    noise_sequence: AtomicU64,
     free_buffers: Arc<Mutex<Vec<Buffer>>>,
     /// Pool of frame-sized output buffers, so the per-frame conversion allocates nothing.
     free_frames: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -375,6 +389,7 @@ impl ImageCopier {
             config,
             src_image,
             queue: Mutex::new(VecDeque::new()),
+            noise_sequence: AtomicU64::new(0),
             free_buffers: Arc::new(Mutex::new(Vec::new())),
             free_frames: Arc::new(Mutex::new(Vec::new())),
             snapshots,
@@ -622,7 +637,13 @@ fn image_copy_driver(world: &World, mut render_context: RenderContext) {
         );
 
         let mut queue = copier.queue.lock().unwrap();
-        queue.push_back((buffer, snapshots, size.width, size.height, format));
+        // Bind settings/identity to the requested frame, never to its later async
+        // completion. No sensor noise or test identity is added to the protocol.
+        let noise = if copier.config.frame_kind == CapturedFrameKind::Rgb8 {
+            world.get_resource::<ExtractedCameraNoise>().map(|n| n.0.clone()).unwrap_or_default()
+        } else { CameraNoiseConfig::default() };
+        let sequence = if noise.enabled { copier.noise_sequence.fetch_add(1, Ordering::Relaxed) } else { 0 };
+        queue.push_back((buffer, snapshots, size.width, size.height, format, noise, sequence));
     }
 
     if let Some(id) = active_frame_id {
@@ -648,7 +669,7 @@ fn receive_image_from_buffer(mut world: DeferredWorld) {
             let mut guard = copier.queue.lock().unwrap();
             guard
                 .pop_front()
-                .map(|(buffer, snapshots, width, height, texture_format)| {
+                .map(|(buffer, snapshots, width, height, texture_format, noise, sequence)| {
                     (
                         buffer,
                         snapshots,
@@ -658,6 +679,8 @@ fn receive_image_from_buffer(mut world: DeferredWorld) {
                         copier.free_buffers.clone(),
                         copier.free_frames.clone(),
                         copier.config.clone(),
+                        noise,
+                        sequence,
                     )
                 })
         };
@@ -671,6 +694,8 @@ fn receive_image_from_buffer(mut world: DeferredWorld) {
             free_buffers,
             free_frames,
             config,
+            noise,
+            noise_sequence,
         )) = next
         else {
             continue;
@@ -710,6 +735,24 @@ fn receive_image_from_buffer(mut world: DeferredWorld) {
                 buffer.unmap();
                 free_buffers.lock().unwrap().push(buffer);
 
+                // Run on the existing async capture worker, outside publisher,
+                // render and physics locks. All RGB handlers share these pixels;
+                // depth and integer captures remain unchanged.
+                let mut scratch = if noise.enabled && noise.blur_sigma_px > 0. {
+                    acquire_frame_buffer(&free_frames, frame_bytes.len())
+                } else { Vec::new() };
+                let result = apply_rgb_noise(&noise, noise_sequence, width, height, &mut frame_bytes, &mut scratch);
+                let valid = match result {
+                    Ok(stats) => {
+                        if stats.applied && noise_sequence % 128 == 0 {
+                            info!("CAMERA_NOISE_APPLIED sequence={} elapsed_us={} gain={} impulse_pixels={} sampled_radiometric_rms_dn={:?}",
+                                noise_sequence, stats.elapsed_us, stats.gain, stats.impulse_pixels, stats.sampled_radiometric_rms_dn);
+                        }
+                        true
+                    }
+                    Err(error) => { warn!("CAMERA_NOISE_REJECTED {error}"); false }
+                };
+                if valid {
                 for (frame_id, mut snapshot) in snapshots {
                     snapshot.captured(CapturedFrame {
                         frame_id,
@@ -719,8 +762,11 @@ fn receive_image_from_buffer(mut world: DeferredWorld) {
                         data: frame_bytes.as_slice(),
                     });
                 }
+                }
 
-                free_frames.lock().unwrap().push(frame_bytes);
+                let mut pool = free_frames.lock().unwrap();
+                pool.push(frame_bytes);
+                if !scratch.is_empty() { pool.push(scratch); }
             })
             .detach();
     }
@@ -816,6 +862,8 @@ impl Plugin for CameraCapturePlugin {
 
         let installed = render_app.world().resource::<ImageCopyDriverInstalled>().0;
         if !installed {
+            render_app.init_resource::<ExtractedCameraNoise>()
+                .add_systems(ExtractSchedule, extract_camera_noise);
             render_app.add_systems(
                 RenderGraph,
                 image_copy_driver

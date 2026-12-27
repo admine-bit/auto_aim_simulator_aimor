@@ -22,7 +22,8 @@ use crate::components::{
 use crate::config::{SceneMap, SimulationConfig};
 use crate::robomaster::power_rune::construct::setup_power_rune;
 use crate::robomaster::prelude::{
-    HERO_ROBOT_CONFIG, INFANTRY_THREE_CONFIG, PowerRuneRoot, Team, TechCoreRoot,
+    ArmorSpec, HERO_ROBOT_CONFIG, INFANTRY_FOUR_CONFIG, INFANTRY_THREE_CONFIG, PowerRuneRoot,
+    RobotConfig, SmallArmorLabel, Team, TechCoreRoot,
 };
 use crate::robomaster::tech_core::construct::setup_tech_core;
 use crate::setup::{
@@ -328,11 +329,21 @@ async fn load_scene(w: AsyncWorld) {
     }
 
     // Robots last, so they can never become dynamic over an empty world.
+    let radar_cfg = w
+        .with_world(|world| world.resource::<SimulationConfig>().radar_station.clone())
+        .await;
+    let radar_replay = radar_cfg.is_enabled() && radar_cfg.replay_8robots;
+
+    let player_tf = if radar_replay {
+        Transform::from_xyz(-30.0, 0.5, -30.0)
+    } else {
+        player_start.transform()
+    };
     let player = w
         .spawn(
             scene("vehicle.glb"),
             (
-                player_start.transform(),
+                player_tf,
                 Infantry::new(Team::Red, INFANTRY_THREE_CONFIG),
                 Controlled,
             ),
@@ -340,30 +351,73 @@ async fn load_scene(w: AsyncWorld) {
         .await;
     w.run(setup_vehicle, player).await;
 
-    let slapper = w
-        .spawn(
-            scene("vehicle.glb"),
-            (
-                Transform::from_xyz(1.0, 1.0, 1.0),
-                Infantry::new(Team::Blue, INFANTRY_THREE_CONFIG),
-                SlapperInfantry,
-            ),
-        )
+    if radar_replay {
+        w.with_world(move |world| {
+            world
+                .entity_mut(player)
+                .insert((RigidBody::Kinematic, Visibility::Hidden));
+        })
         .await;
-    w.run(setup_vehicle, slapper).await;
 
-    let hero = w
-        .spawn(
-            scene("HERO.glb"),
-            (
-                Transform::from_xyz(2.0, 1.0, 1.0),
-                Infantry::new(Team::Blue, HERO_ROBOT_CONFIG),
-                SlapperInfantry,
-                ActiveSlapper,
-            ),
-        )
-        .await;
-    w.run(setup_vehicle, hero).await;
+        const SENTRY_ROBOT_CONFIG: RobotConfig =
+            RobotConfig::new(ArmorSpec::Small(SmallArmorLabel::Sentry), 4);
+        let roster: [(&'static str, i32, &'static str, Team, RobotConfig); 8] = [
+            ("blue_hero_engineer", 0, "HERO.glb", Team::Blue, HERO_ROBOT_CONFIG),
+            ("blue_standard", 2, "vehicle.glb", Team::Blue, INFANTRY_THREE_CONFIG),
+            ("blue_standard_2", 3, "vehicle.glb", Team::Blue, INFANTRY_FOUR_CONFIG),
+            ("blue_sentry", 5, "vehicle.glb", Team::Blue, SENTRY_ROBOT_CONFIG),
+            ("red_hero_engineer", 6, "HERO.glb", Team::Red, HERO_ROBOT_CONFIG),
+            ("red_standard", 8, "vehicle.glb", Team::Red, INFANTRY_THREE_CONFIG),
+            ("red_standard_2", 9, "vehicle.glb", Team::Red, INFANTRY_FOUR_CONFIG),
+            ("red_sentry", 11, "vehicle.glb", Team::Red, SENTRY_ROBOT_CONFIG),
+        ];
+
+        for (idx, (key, slot_id, glb, team, rcfg)) in roster.into_iter().enumerate() {
+            let ent = w
+                .spawn(
+                    scene(glb),
+                    (
+                        Transform::from_xyz(-10.0 + idx as f32 * 2.5, 0.35, 0.0),
+                        Infantry::new(team, rcfg),
+                        SlapperInfantry,
+                    ),
+                )
+                .await;
+            w.run(setup_vehicle, ent).await;
+            w.with_world(move |world| {
+                world.entity_mut(ent).insert((
+                    RigidBody::Kinematic,
+                    crate::radar_station::RadarReplayRobot { key, slot_id },
+                ));
+            })
+            .await;
+        }
+    } else {
+        let slapper = w
+            .spawn(
+                scene("vehicle.glb"),
+                (
+                    Transform::from_xyz(1.0, 1.0, 1.0),
+                    Infantry::new(Team::Blue, INFANTRY_THREE_CONFIG),
+                    SlapperInfantry,
+                ),
+            )
+            .await;
+        w.run(setup_vehicle, slapper).await;
+
+        let hero = w
+            .spawn(
+                scene("HERO.glb"),
+                (
+                    Transform::from_xyz(2.0, 1.0, 1.0),
+                    Infantry::new(Team::Blue, HERO_ROBOT_CONFIG),
+                    SlapperInfantry,
+                    ActiveSlapper,
+                ),
+            )
+            .await;
+        w.run(setup_vehicle, hero).await;
+    }
 
     info!("scene loaded");
 }

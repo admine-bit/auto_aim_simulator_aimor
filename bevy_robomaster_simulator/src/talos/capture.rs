@@ -46,6 +46,7 @@ pub struct ExtractedPoseData {
 struct CapturedPoseData {
     gimbal_ros: [f32; 3],
     gimbal_quat: [f32; 4],
+    gimbal_pitch_velocity: f32,
     muzzle_rel: [f32; 3],
     camera_rel: [f32; 3],
     camera_quat: [f32; 4],
@@ -133,6 +134,12 @@ impl SnapshotAsync for TalosSnapshot {
 #[derive(Default)]
 struct TalosSnapshotCreator {}
 
+/// A readiness hint must never stall the render thread behind an asynchronous image publish.
+/// The publisher checks readiness again when the image/pose bundle is actually committed.
+fn publisher_readiness_hint<T>(publisher: &Mutex<T>, ready: impl FnOnce(&T) -> bool) -> bool {
+    publisher.try_lock().is_ok_and(|guard| ready(&guard))
+}
+
 impl GpuCaptureHandler for TalosSnapshotCreator {
     fn captured(
         &self,
@@ -142,7 +149,7 @@ impl GpuCaptureHandler for TalosSnapshotCreator {
         // Avoid GPU-to-CPU transfers and full-frame conversion while the client is busy.
         // Keep the commit-time check too: asynchronous completions may race this hint.
         let ctx = world.get_resource::<TalosCaptureContextShared>()?;
-        if !ctx.0.lock().ok()?.synchronized_frame_consumed() {
+        if !publisher_readiness_hint(&ctx.0, ShmPublisher::synchronized_frame_consumed) {
             return None;
         }
         // Timestamp, frame sequence and pose must come from the same ExtractSchedule snapshot.
@@ -159,6 +166,43 @@ impl GpuCaptureHandler for TalosSnapshotCreator {
             pose,
             camera_info,
         }))
+    }
+}
+
+#[cfg(test)]
+mod readiness_hint_tests {
+    use super::publisher_readiness_hint;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    #[test]
+    fn readiness_hint_preserves_the_publishers_consumption_check() {
+        let publisher = Mutex::new(false);
+        assert!(!publisher_readiness_hint(&publisher, |consumed| *consumed));
+        *publisher.lock().unwrap() = true;
+        assert!(publisher_readiness_hint(&publisher, |consumed| *consumed));
+    }
+
+    #[test]
+    fn readiness_hint_skips_a_busy_publisher_without_waiting() {
+        let publisher = Arc::new(Mutex::new(true));
+        let held = publisher.lock().unwrap();
+        let worker_publisher = Arc::clone(&publisher);
+        let (sender, receiver) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let ready = publisher_readiness_hint(&worker_publisher, |_| {
+                panic!("a busy publisher must not be inspected")
+            });
+            sender.send(ready).unwrap();
+        });
+
+        // Release the lock and join even if this regresses to a blocking lock, so a failing test
+        // finishes with an assertion instead of leaving a permanently blocked worker.
+        let result = receiver.recv_timeout(Duration::from_secs(1));
+        drop(held);
+        worker.join().unwrap();
+        assert_eq!(result, Ok(false));
+        assert!(publisher_readiness_hint(&publisher, |consumed| *consumed));
     }
 }
 
@@ -181,6 +225,7 @@ pub fn publish_talos_runtime_state_system(
     frame_stamp: Res<TalosFrameStamp>,
     following: Res<SubscribeAutoAim>,
     vision_mode: Res<VisionMode>,
+    fire_feedback: Res<crate::components::ProjectileFireFeedback>,
 ) {
     let Some(ctx) = context else {
         return;
@@ -191,7 +236,8 @@ pub fn publish_talos_runtime_state_system(
             timestamp_ns: frame_stamp.timestamp_ns,
             following: u8::from(following.load(Ordering::Acquire)),
             vision_mode: vision_mode.0,
-            _pad: [0; 54],
+            fire_toggle: fire_feedback.toggle,
+            _pad: [0; 53],
         });
     }
 }
@@ -231,7 +277,7 @@ fn extract_pose_data(
     mut pose_data: ResMut<ExtractedPoseData>,
     frame_stamp: Extract<Res<TalosFrameStamp>>,
     camera: Extract<Query<(&GlobalTransform, &Camera), With<CaptureCamera>>>,
-    gimbal: Extract<Query<&GlobalTransform, (With<Controlled>, With<InfantryGimbal>)>>,
+    gimbal: Extract<Query<(&GlobalTransform, &InfantryGimbal), With<Controlled>>>,
     muzzle_offset: Extract<Query<&GlobalTransform, (With<InfantryLaunchOffset>, With<Controlled>)>>,
     chassis_obs: Extract<Res<ChassisObservationFrame>>,
 ) {
@@ -245,7 +291,7 @@ fn extract_pose_data(
         pose_data.valid = false;
         return;
     };
-    let Ok(gimbal_transform) = gimbal.single() else {
+    let Ok((gimbal_transform, gimbal_state)) = gimbal.single() else {
         pose_data.pose = None;
         pose_data.valid = false;
         return;
@@ -277,6 +323,7 @@ fn extract_pose_data(
         cam_transform,
         gimbal_transform,
         muzzle_global,
+        gimbal_state.pitch_velocity,
         &chassis_obs,
         pose_data.frame_seq,
         pose_data.timestamp_ns,
@@ -319,6 +366,7 @@ fn captured_pose_data(
     cam_transform: &GlobalTransform,
     gimbal_transform: &GlobalTransform,
     muzzle_global: &GlobalTransform,
+    gimbal_pitch_velocity: f32,
     chassis_obs: &ChassisObservationFrame,
     frame_seq: u64,
     timestamp_ns: u64,
@@ -347,6 +395,8 @@ fn captured_pose_data(
     CapturedPoseData {
         gimbal_ros: [gimbal_ros.x, gimbal_ros.y, gimbal_ros.z],
         gimbal_quat: [gimbal_rot.w, gimbal_rot.x, gimbal_rot.y, gimbal_rot.z],
+        // ROS/wire pitch is negative for elevation, opposite the local pitch actuator.
+        gimbal_pitch_velocity: -gimbal_pitch_velocity,
         muzzle_rel: [muzzle.x, muzzle.y, muzzle.z],
         camera_rel: [camera.x, camera.y, camera.z],
         camera_quat: [
@@ -402,10 +452,33 @@ mod pose_tests {
             camera,
             gimbal,
             muzzle,
+            0.0,
             &ChassisObservationFrame::default(),
             17,
             1234,
         )
+    }
+
+    #[test]
+    fn pitch_rate_uses_wire_sign_and_existing_pose_auxiliary_bytes() {
+        assert_eq!(size_of::<PoseMeta>(), 64);
+        assert_eq!(std::mem::offset_of!(PoseMeta, _pad), 48);
+        assert_eq!(size_of::<ShmMetaRegion>(), 3712);
+        let gimbal = GlobalTransform::IDENTITY;
+        for local_rate in [-1.25_f32, 0.0, 0.75] {
+            let pose = captured_pose_data(
+                &GlobalTransform::IDENTITY,
+                &gimbal,
+                &GlobalTransform::from(Transform::from_rotation(Quat::from_rotation_x(
+                    -PI / 2.0,
+                ))),
+                local_rate,
+                &ChassisObservationFrame::default(),
+                17,
+                1234,
+            );
+            assert_eq!(pose.gimbal_pitch_velocity, -local_rate);
+        }
     }
 
     #[test]
@@ -565,10 +638,13 @@ fn publish_pose_data(
         timestamp_ns,
     );
 
-    publisher.publish_pose(
+    publisher.publish_pose_with_aux(
         PoseIndex::Gimbal,
         [0.0, 0.0, 0.0],
         pose.gimbal_quat,
+        // Existing auxiliary bytes 48..52 carry actual pitch-axis rad/s. The following
+        // float is feedback schema 1, so a new bridge rejects an old publisher's zero padding.
+        [pose.gimbal_pitch_velocity, 1.0, 0.0, 0.0],
         frame_seq,
         timestamp_ns,
     );

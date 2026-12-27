@@ -24,9 +24,21 @@ fi
 SIMULATOR_DIR="${SIMULATOR_DIR:-${SCRIPT_DIR}}"
 SIMULATOR_BIN="${SIMULATOR_BIN:-}"
 SIMULATOR_LIB_DIR="${SIMULATOR_LIB_DIR:-}"
-PROGRAM_PATH="${PROGRAM_PATH:-${PROJECT_ROOT}/imca_vision_26aim/build/standard_mpc}"
-PROGRAM_WORKDIR="${PROGRAM_WORKDIR:-${PROJECT_ROOT}/imca_vision_26aim}"
-PROGRAM_ARGS=("configs/sentry.yaml")
+UV_VISION_DIR="${UV_VISION_DIR:-/home/ad/code_game/imca_vision_26aim_uv}"
+UV_VISION_BIN="${UV_VISION_BIN:-${UV_VISION_DIR}/build/auto_aim_debug_mpc}"
+UV_SHIM="${UV_SHIM:-${SCRIPT_DIR}/legacy_vision/libcamera_shim.so}"
+UV_GIMBAL_HEIGHT_OFFSET_M="${UV_GIMBAL_HEIGHT_OFFSET_M:--0.3}"
+PROGRAM_PATH="${PROGRAM_PATH:-/usr/bin/python3}"
+PROGRAM_WORKDIR="${PROGRAM_WORKDIR:-${UV_VISION_DIR}}"
+PROGRAM_ARGS=(
+  "${SCRIPT_DIR}/legacy_vision/bridge.py"
+  --source "${UV_VISION_DIR}"
+  --runtime "${UV_VISION_DIR}"
+  --vision-workdir "${UV_VISION_DIR}"
+  --vision "${UV_VISION_BIN}"
+  --shim "${UV_SHIM}"
+  --gimbal-height-offset-m "${UV_GIMBAL_HEIGHT_OFFSET_M}"
+)
 CARGO_BIN="${CARGO_BIN:-cargo}"
 AUTO_AIM="${AUTO_AIM:-0}"
 IMCA_VISION_DEBUG_WINDOWS="${IMCA_VISION_DEBUG_WINDOWS:-0}"
@@ -43,6 +55,8 @@ RED_RUNE_MODE="${RED_RUNE_MODE:-large}"
 BLUE_RUNE_MODE="${BLUE_RUNE_MODE:-large}"
 # random 在启动时随机一次；red_cw / red_ccw 固定红方观测方向用于复现，蓝方相反。
 RUNE_DIRECTION="${RUNE_DIRECTION:-random}"
+# 默认强制仿真进程使用 NVIDIA 独显 Vulkan 驱动（仅作用于仿真进程）；设为 0 关闭。
+SIMULATOR_FORCE_NVIDIA="${SIMULATOR_FORCE_NVIDIA:-1}"
 # =====================
 
 META_FILE="/tmp/talos_ipc_meta"
@@ -164,6 +178,7 @@ done
 [[ -d "$PROGRAM_WORKDIR" ]] || die "程序工作目录不存在：$PROGRAM_WORKDIR"
 [[ "$IPC_TIMEOUT_SECONDS" =~ ^[0-9]+$ ]] || die "IPC_TIMEOUT_SECONDS 必须是非负整数：$IPC_TIMEOUT_SECONDS"
 [[ "$IMCA_VISION_DEBUG_WINDOWS" == "0" || "$IMCA_VISION_DEBUG_WINDOWS" == "1" ]] || die "IMCA_VISION_DEBUG_WINDOWS 必须是 0 或 1：$IMCA_VISION_DEBUG_WINDOWS"
+[[ "$SIMULATOR_FORCE_NVIDIA" == "0" || "$SIMULATOR_FORCE_NVIDIA" == "1" ]] || die "SIMULATOR_FORCE_NVIDIA 必须是 0 或 1：$SIMULATOR_FORCE_NVIDIA"
 for rune_variable in RED_RUNE_MODE BLUE_RUNE_MODE; do
   case "${!rune_variable}" in
     small|large) ;;
@@ -320,6 +335,15 @@ else
       fi
       log "未找到已编译仿真器，使用 cargo 构建并启动"
       simulator_command=("$CARGO_BIN" run --release)
+    fi
+    if [[ "$SIMULATOR_FORCE_NVIDIA" == "1" ]] && [[ -f /usr/share/vulkan/icd.d/nvidia_icd.json ]]; then
+      export __NV_PRIME_RENDER_OFFLOAD=1
+      export __GLX_VENDOR_LIBRARY_NAME=nvidia
+      export __VK_LAYER_NV_optimus=NVIDIA_only
+      export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json
+      export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json
+      export WGPU_BACKEND=vulkan
+      log "仿真图形设备：强制使用 NVIDIA Vulkan ICD"
     fi
     simulator_command=(nice -n "$SIMULATOR_NICE" "${simulator_command[@]}")
     if [[ -n "$SIMULATOR_CPU_SET" ]]; then

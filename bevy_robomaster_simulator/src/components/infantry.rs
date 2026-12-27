@@ -29,6 +29,8 @@ pub struct InfantryChassis {
 pub struct InfantryGimbal {
     pub local_yaw: f32,
     pub pitch: f32,
+    /// Actual pitch-axis motion after the existing travel limit, in local rad/s.
+    pub pitch_velocity: f32,
 }
 
 #[derive(Component)]

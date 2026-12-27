@@ -1,5 +1,5 @@
 mod camera;
-mod ballistic_hud;
+pub(crate) mod ballistic_hud;
 mod ballistics;
 mod chassis_observation;
 mod controller;

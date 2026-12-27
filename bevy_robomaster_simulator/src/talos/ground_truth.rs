@@ -58,12 +58,15 @@ fn ros_yaw(global_tf: &GlobalTransform) -> f32 {
 pub fn publish_ground_truth_system(
     context: Option<Res<TalosCaptureContext>>,
     frame_stamp: Res<TalosFrameStamp>,
+    virtual_time: Res<Time<Virtual>>,
+    mut emitted_exposure: Local<bool>,
+    mut last_scenario_ns: Local<u128>,
     infantry_query: Query<
-        (&GlobalTransform, Option<&AngularVelocity>, &Infantry),
+        (Entity, &GlobalTransform, Option<&AngularVelocity>, &Infantry),
         Without<Controlled>,
     >,
     controlled_query: Query<
-        (&GlobalTransform, Option<&AngularVelocity>, &Infantry),
+        (Entity, &GlobalTransform, Option<&AngularVelocity>, &Infantry),
         With<Controlled>,
     >,
     rune_query: Query<(
@@ -87,8 +90,12 @@ pub fn publish_ground_truth_system(
 
     // Collect robot ground truth from all infantry robots
     let all_robots = infantry_query.iter().chain(controlled_query.iter());
+    let emit_scen = crate::fire_trace::scenario_enabled() && !crate::eval_scenario::spec_active();
+    let sim_ns = virtual_time.elapsed().as_nanos();
+    let sample_due = emit_scen && (!*emitted_exposure || sim_ns.saturating_sub(*last_scenario_ns) >= 50_000_000);
+    let mut scenario_robots = Vec::new();
 
-    for (global_tf, ang_vel, infantry) in all_robots {
+    for (entity, global_tf, ang_vel, infantry) in all_robots {
         let pos_ros = to_ros_vec3(global_tf.translation());
         let team = &infantry.team;
         let config = infantry.config;
@@ -101,6 +108,24 @@ pub fn publish_ground_truth_system(
             .unwrap_or(0.0);
 
         let yaw = ros_yaw(global_tf);
+
+        if sample_due {
+            let robot_id = format!(
+                "{:?}_{:?}_{}",
+                team,
+                config.armor.label(),
+                entity.to_bits()
+            )
+            .to_ascii_lowercase();
+            scenario_robots.push(serde_json::json!({
+                "target_id": robot_id,
+                "team": format!("{:?}", team).to_ascii_lowercase(),
+                "label": format!("{:?}", config.armor.label()).to_ascii_lowercase(),
+                "position_ros": [pos_ros.x, pos_ros.y, pos_ros.z],
+                "yaw": yaw,
+                "vyaw": vyaw,
+            }));
+        }
 
         if (batch.target_count as usize) < GROUND_TRUTH_MAX_TARGETS {
             let idx = batch.target_count as usize;
@@ -117,6 +142,26 @@ pub fn publish_ground_truth_system(
                 _pad: [0; 24],
             };
             batch.target_count += 1;
+        }
+    }
+
+    if sample_due && !scenario_robots.is_empty() {
+        *last_scenario_ns = sim_ns;
+        if !*emitted_exposure {
+            *emitted_exposure = true;
+            crate::fire_trace::emit_scenario(serde_json::json!({
+                "event": "exposure_start",
+                "sim_ns": sim_ns.to_string(),
+                "frame_seq": frame_seq,
+                "robots": scenario_robots,
+            }));
+        } else {
+            crate::fire_trace::emit_scenario(serde_json::json!({
+                "event": "scenario_sample",
+                "sim_ns": sim_ns.to_string(),
+                "frame_seq": frame_seq,
+                "robots": scenario_robots,
+            }));
         }
     }
 

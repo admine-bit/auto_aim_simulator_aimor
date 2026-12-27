@@ -186,6 +186,7 @@ pub fn gimbal_controls(
 
     let controller = controller.controlled;
     let rotation_speed = config.vehicle.gimbal_rotation_speed * controller.gimbal_scale() * dt;
+    let previous_pitch = gimbal_data.pitch;
     gimbal_data.local_yaw += controller.gimbal.x * rotation_speed + controller.gimbal_delta.x;
     gimbal_data.pitch += controller.gimbal.y * rotation_speed + controller.gimbal_delta.y;
 
@@ -193,6 +194,11 @@ pub fn gimbal_controls(
         -config.vehicle.gimbal_pitch_limit,
         config.vehicle.gimbal_pitch_limit,
     );
+    gimbal_data.pitch_velocity = if dt > 0.0 {
+        (gimbal_data.pitch - previous_pitch) / dt
+    } else {
+        0.0
+    };
 
     let gimbal_rotation =
         Quat::from_euler(EulerRot::YXZ, gimbal_data.local_yaw, gimbal_data.pitch, 0.0);
@@ -217,12 +223,18 @@ pub fn remote_gimbal_controls(
 
     let controller = controller.remote;
     let rotation_speed = config.vehicle.gimbal_rotation_speed * controller.gimbal_scale() * dt;
+    let previous_pitch = gimbal_data.pitch;
     gimbal_data.local_yaw += controller.gimbal.x * rotation_speed;
     gimbal_data.pitch += controller.gimbal.y * rotation_speed;
     gimbal_data.pitch = gimbal_data.pitch.clamp(
         -config.vehicle.gimbal_pitch_limit,
         config.vehicle.gimbal_pitch_limit,
     );
+    gimbal_data.pitch_velocity = if dt > 0.0 {
+        (gimbal_data.pitch - previous_pitch) / dt
+    } else {
+        0.0
+    };
 
     let gimbal_rotation =
         Quat::from_euler(EulerRot::YXZ, gimbal_data.local_yaw, gimbal_data.pitch, 0.0);

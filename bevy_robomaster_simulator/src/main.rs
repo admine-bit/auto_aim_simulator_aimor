@@ -2,8 +2,11 @@
 mod capture;
 mod components;
 mod config;
+mod eval_scenario;
 mod frame_pacing;
+mod fire_trace;
 mod handler;
+mod radar_station;
 mod robomaster;
 mod scene;
 mod setup;
@@ -12,6 +15,7 @@ mod systems;
 mod telemetry;
 mod terrain_collision;
 mod util;
+mod waveform;
 
 #[cfg(feature = "ros2")]
 mod ros2;
@@ -96,7 +100,14 @@ fn fixed_time_from_config(config: &SimulationConfig) -> Time<Fixed> {
 }
 
 #[cfg(feature = "talos")]
-fn should_enable_talos_plugin(_app: &App) -> bool {
+fn should_enable_talos_plugin(app: &App) -> bool {
+    if app
+        .world()
+        .get_resource::<SimulationConfig>()
+        .is_some_and(|c| c.radar_station.is_enabled())
+    {
+        return false;
+    }
     #[cfg(feature = "ros2")]
     let ros_capture_active = app
         .world()
@@ -136,6 +147,11 @@ fn main() {
             .set(TaskPoolPlugin { task_pool_options })
             .set(WindowPlugin {
                 primary_window: Some(Window {
+                    title: "Daedalus Simulator".to_string(),
+                    resolution: bevy::window::WindowResolution::new(
+                        config.window.width.max(960),
+                        config.window.height.max(600),
+                    ),
                     present_mode,
                     fit_canvas_to_parent: true,
                     ..default()
@@ -147,11 +163,12 @@ fn main() {
             .with_collision_hooks::<terrain_collision::SimulationCollisionHooks>(),
     ));
     app.insert_resource(WinitSettings::continuous());
+    app.insert_resource(ClearColor(Color::srgb(0.055, 0.065, 0.08)));
     app.add_plugins(frame_pacing::FramePacingPlugin);
 
-    if config.debug.egui {
+    if config.debug.egui || (config.waveform.enabled && !config.radar_station.is_enabled()) {
         app.add_plugins(EguiPlugin::default());
-        if config.debug.inspector {
+        if config.debug.egui && config.debug.inspector {
             app.add_plugins(WorldInspectorPlugin::new());
         }
     }
@@ -160,8 +177,15 @@ fn main() {
         .add_plugins(systems::BallisticHudPlugin)
         .add_plugins(MetalFxPlugin)
         .add_plugins(crate::scene::ScenePlugin)
-        .add_plugins(ConfigPlugin)
-        .init_resource::<CameraMode>()
+        .add_plugins(crate::eval_scenario::EvalScenarioPlugin)
+        .add_plugins(ConfigPlugin);
+    if config.waveform.enabled && !config.radar_station.is_enabled() {
+        app.add_plugins(waveform::WaveformPlugin);
+    }
+    if config.radar_station.is_enabled() {
+        app.add_plugins(radar_station::RadarStationPlugin);
+    }
+    app.init_resource::<CameraMode>()
         .init_resource::<ProjectileStatistics>()
         .init_resource::<ChassisObservationFrame>()
         .init_resource::<PreviousKinematicState>()
@@ -172,10 +196,7 @@ fn main() {
         .insert_resource(SubstepCount(config.physics.substep_count))
         .insert_resource(fixed_time_from_config(&config))
         .insert_resource(SubscribeAutoAim(AtomicBool::new(false)))
-        .insert_resource(ProjectileCooldown(Timer::from_seconds(
-            config.projectile.cooldown,
-            TimerMode::Once,
-        )))
+        .init_resource::<ProjectileCooldown>()
         .add_systems(
             Startup,
             (setup, setup_projectile, capture_cursor_on_startup),

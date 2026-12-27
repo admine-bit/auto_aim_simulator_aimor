@@ -1,5 +1,5 @@
 mod construct;
 mod consts;
 pub mod prelude;
-mod rotation;
-mod update;
+pub(crate) mod rotation;
+pub(crate) mod update;

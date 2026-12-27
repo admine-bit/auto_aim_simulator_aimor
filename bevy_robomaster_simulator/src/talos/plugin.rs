@@ -4,12 +4,11 @@ use crate::components::{
     Controlled, InfantryChassis, InfantryGimbal, InfantryLaunchOffset, SubscribeAutoAim,
 };
 use crate::config::SimulationConfig;
-use crate::systems::{GimbalAimTarget, GimbalAimTracker, projectile_launch};
+use crate::systems::{GimbalAimTarget, GimbalAimTracker, request_projectile};
 use crate::talos::capture::{
     TalosCaptureContext, TalosCapturePlugin, TalosFrameStamp, advance_talos_frame_stamp,
     publish_talos_runtime_state_system,
 };
-use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
 use bevy::render::render_resource::TextureFormat;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -73,7 +72,8 @@ impl Plugin for TalosPlugin {
             fov_y: self.config.fov_y,
         };
 
-        app.init_resource::<TalosFrameStamp>();
+        app.init_resource::<TalosFrameStamp>()
+            .init_resource::<crate::components::ProjectileFireFeedback>();
 
         app.add_plugins(TalosCapturePlugin {
             config: capture_config,
@@ -103,8 +103,7 @@ impl Plugin for TalosPlugin {
         );
         app.add_systems(
             Last,
-            process_subscription
-                .run_if(|enabled: Res<SubscribeAutoAim>| enabled.load(Ordering::Acquire)),
+            process_subscription,
         );
     }
 }
@@ -112,42 +111,65 @@ impl Plugin for TalosPlugin {
 fn process_subscription(
     context: Option<Res<ShmSubscriberRes>>,
     mut commands: Commands,
-    gimbal: Single<
-        (Entity, Option<&mut GimbalAimTracker>),
-        (
-            With<Controlled>,
-            With<InfantryGimbal>,
-            Without<InfantryChassis>,
-            Without<InfantryLaunchOffset>,
-        ),
-    >,
+    enabled: Res<SubscribeAutoAim>,
+    mut last_enabled: Local<Option<bool>>,
 ) {
+    let active=enabled.load(Ordering::Acquire);
+    if *last_enabled!=Some(active) {
+        crate::fire_trace::emit(serde_json::json!({"event":"subscription","enabled":active}));
+        *last_enabled=Some(active);
+    }
+    if !active { return; }
     let Some(ctx) = context else {
         return;
     };
-    let (gimbal_entity, tracker) = gimbal.into_inner();
-
     let Some(cmd) = recv_gimbal_cmd(&ctx) else {
+        return;
+    };
+    commands.queue(move |world: &mut World| { apply_talos_command(world,cmd); });
+}
+
+pub(crate) fn apply_talos_command(world: &mut World, cmd: GimbalCmd) {
+    let sim_ns=world.get_resource::<Time<Virtual>>().map(|t|t.elapsed().as_nanos().to_string());
+    let frame=world.get_resource::<TalosFrameStamp>().map(|f|f.frame_seq);
+    crate::fire_trace::emit(serde_json::json!({"event":"consume", "source":"talos",
+        "request_id":cmd.timestamp_ns.to_string(),"fire":cmd.fire_advice,
+        "distance":cmd.distance_m,"sim_ns":sim_ns,"frame":frame}));
+    if !cmd.yaw_deg.is_finite() || !cmd.pitch_deg.is_finite() || !cmd.distance_m.is_finite() {
+        crate::fire_trace::emit(serde_json::json!({"event":"command_reject","request_id":cmd.timestamp_ns.to_string(),
+            "reason":"invalid_command","source":"talos"}));
+        return;
+    }
+    let mut query=world.query_filtered::<(Entity,Option<&mut GimbalAimTracker>),
+        (With<Controlled>,With<InfantryGimbal>,Without<InfantryChassis>,Without<InfantryLaunchOffset>)>();
+    let Ok((gimbal_entity,tracker))=query.single_mut(world) else {
+        crate::fire_trace::emit(serde_json::json!({"event":"command_reject","request_id":cmd.timestamp_ns.to_string(),
+            "reason":"gimbal_missing_or_multiple","source":"talos"}));
         return;
     };
     // No solution from the solver: drop the target so the PID loop stops driving.
     if cmd.distance_m == -1.0 {
-        commands.entity(gimbal_entity).remove::<GimbalAimTracker>();
+        world.entity_mut(gimbal_entity).remove::<GimbalAimTracker>();
+        crate::fire_trace::emit(serde_json::json!({"event":"command_reject","request_id":cmd.timestamp_ns.to_string(),
+            "reason":"no_control_target","source":"talos"}));
         return;
     }
-    if cmd.fire_advice == 1 {
-        commands.queue(|w: &mut World| {
-            w.run_system_once(projectile_launch).unwrap();
-        });
-    }
-
     let target = target_from_talos_degrees(cmd.yaw_deg, cmd.pitch_deg);
     match tracker {
         Some(mut tracker) => tracker.retarget(target),
         None => {
-            commands
-                .entity(gimbal_entity)
+            world
+                .entity_mut(gimbal_entity)
                 .insert(GimbalAimTracker::new(target));
+        }
+    }
+    if cmd.fire_advice == 1 { request_projectile(world,"talos",cmd.timestamp_ns); }
+}
+
+pub(crate) fn publish_fire_toggle(world: &World, toggle: u8) {
+    if let Some(context) = world.get_resource::<TalosCaptureContext>() {
+        if let Ok(mut publisher) = context.publisher.lock() {
+            publisher.publish_fire_toggle(toggle);
         }
     }
 }

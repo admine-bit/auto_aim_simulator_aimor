@@ -1,5 +1,6 @@
 pub mod depth;
 pub mod driver;
+pub mod noise;
 pub mod view_copy;
 
 use bevy::camera::RenderTarget;
